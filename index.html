@@ -4,9 +4,11 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>易经铜钱占卜</title>
+<!-- 本地依赖：three.js r128 + GLTFLoader + meshopt 解码器。不再走 Google Fonts / cdnjs / jsdelivr，避免国内网络阻塞首屏 -->
+<script defer src="vendor/three.min.js"></script>
+<script defer src="vendor/meshopt_decoder.js"></script>
+<script defer src="vendor/GLTFLoader.js"></script>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@300;400;600;700&display=swap');
-
   :root {
     --bg: #0a0804;
     --paper: #1a1208;
@@ -18,6 +20,7 @@
     --ink: #e8dcc0;
     --ink-dim: #8a7a5a;
     --glow: rgba(201,168,76,0.3);
+    --serif: 'Noto Serif SC','Source Han Serif SC','Songti SC','STSong','SimSun','NSimSun',serif;
   }
 
   * { margin:0; padding:0; box-sizing:border-box; }
@@ -25,7 +28,7 @@
   body {
     background: var(--bg);
     color: var(--ink);
-    font-family: 'Noto Serif SC', serif;
+    font-family: var(--serif);
     min-height: 100vh;
     overflow-x: hidden;
     position: relative;
@@ -307,7 +310,7 @@
     background: none;
     border: 1px solid var(--gold);
     color: var(--gold-light);
-    font-family: 'Noto Serif SC', serif;
+    font-family: var(--serif);
     font-size: 15px;
     letter-spacing: 6px;
     padding: 14px 40px;
@@ -339,7 +342,7 @@
     background: none;
     border: 1px solid var(--ink-dim);
     color: var(--ink-dim);
-    font-family: 'Noto Serif SC', serif;
+    font-family: var(--serif);
     font-size: 12px;
     letter-spacing: 4px;
     padding: 8px 24px;
@@ -623,9 +626,19 @@
     text-align: center;
     font-size: 10px;
     color: var(--ink-dim);
-    opacity: 0.5;
+    opacity: 0.75;
     margin-top: 4px;
     letter-spacing: 1px;
+    line-height: 1.8;
+  }
+  .api-note a {
+    color: var(--gold-dim);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .api-note .sub {
+    display: block;
+    opacity: 0.8;
   }
 </style>
 </head>
@@ -651,7 +664,7 @@
 
         <!-- Turtle Image -->
         <div class="turtle-container" id="turtleContainer">
-          <img src="true.png" alt="神龟" class="turtle-img" id="turtleImg" />
+          <img src="true.webp" alt="神龟" class="turtle-img" id="turtleImg" />
         </div>
 
         <!-- Coins rendered OVER the stage, positioned by JS -->
@@ -1010,49 +1023,261 @@ let throwCount = 0;
 let isThrowingNow = false;
 
 // =====================
-// RANDOM (真随机 via quantum API with fallback)
+// RANDOM — NIST Randomness Beacon 2.0 → 浏览器加密随机兜底
 // =====================
-async function getTrueRandom() {
-  // Try ANU QRNG (quantum random numbers)
-  try {
-    const r = await fetch('https://qrng.anu.edu.au/API/jsonI.php?length=1&type=uint8', {timeout:3000});
-    if(r.ok){
-      const d = await r.json();
-      document.getElementById('apiNote').textContent = '真随机数 · 量子随机数发生器';
-      return d.data[0]; // 0-255
-    }
-  } catch(e){}
-  // Try random.org
-  try {
-    const r = await fetch('https://www.random.org/integers/?num=1&min=0&max=255&col=1&base=10&format=plain&rnd=new');
-    if(r.ok){
-      const t = await r.text();
-      document.getElementById('apiNote').textContent = '真随机数 · random.org';
-      return parseInt(t.trim());
-    }
-  } catch(e){}
-  // Fallback: crypto.getRandomValues
-  document.getElementById('apiNote').textContent = '伪随机数 · 浏览器加密随机';
-  const arr = new Uint8Array(1);
-  crypto.getRandomValues(arr);
-  return arr[0];
+// 信标每 60 秒发布一个 512 位随机值，带签名与哈希链，任何人都能按脉冲序号逐位复核。
+// 它的熵源包含 NIST 基于纠缠光子 Bell 检验的量子随机源，并与另外的随机源混合后输出，
+// 所以准确说法是「含量子纠缠来源的公开随机数」，不是纯纠缠认证随机数。
+// 页面一打开就在后台取回一池比特，摇卦时直接取用，不再等网络。
+const NIST_BASE = 'https://beacon.nist.gov/beacon/2.0';
+const NIST_TIMEOUT_MS = 3000;     // 真超时（AbortController），旧代码的 {timeout:3000} 其实无效
+const NIST_FILL_PULSES = 2;       // 每次补充取 2 个脉冲 = 1024 位 ≈ 56 次摇卦；少发请求，避免校园网共用 IP 被限流
+const NIST_MAX_REQ_PER_MIN = 5;   // 匿名配额约 5 次/分钟，保守限速
+const NIST_MAX_BACKLOG = 600;     // 游标落后超过这个数就直接跳到最新一段
+const RAND_CURSOR_KEY = 'ching.rand.cursor.v1';
+
+const rand = {
+  pulses: [],        // 已取回、待消费的脉冲（按 pulseIndex 升序）
+  nextIndex: null,   // 下一个要取的 pulseIndex：保证同一个脉冲不会被重复使用
+  reqTimes: [],      // 最近请求时间戳，用于限速
+  lastAttempt: 0,
+  source: 'none',    // 'nist' | 'crypto'
+  meta: null,        // 最近一次消费的脉冲，用于界面显示
+  filling: null
+};
+
+function hexToBits(hex) {
+  const bits = new Array(hex.length * 4);
+  for (let i = 0, k = 0; i < hex.length; i++) {
+    const v = parseInt(hex[i], 16);
+    bits[k++] = (v >> 3) & 1;
+    bits[k++] = (v >> 2) & 1;
+    bits[k++] = (v >> 1) & 1;
+    bits[k++] = v & 1;
+  }
+  return bits;
 }
 
-// Simulate one coin: returns 2 (yin/back) or 3 (yang/face)
-// Probability: 50/50 (true random)
+async function fetchJSON(url, timeoutMs) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function nistBudgetLeft() {
+  const now = Date.now();
+  rand.reqTimes = rand.reqTimes.filter(t => now - t < 60000);
+  return NIST_MAX_REQ_PER_MIN - rand.reqTimes.length;
+}
+
+function parsePulse(d) {
+  const p = d && d.pulse;
+  if (!p || p.statusCode !== 0) throw new Error('bad pulse');
+  if (typeof p.outputValue !== 'string' || !/^[0-9a-fA-F]{128}$/.test(p.outputValue)) {
+    throw new Error('bad outputValue');
+  }
+  if (!Number.isInteger(p.chainIndex) || !Number.isInteger(p.pulseIndex)) throw new Error('bad index');
+  return {
+    chainIndex: p.chainIndex,
+    pulseIndex: p.pulseIndex,
+    timeStamp: p.timeStamp,
+    bits: hexToBits(p.outputValue),
+    offset: 0
+  };
+}
+
+function loadCursor() {
+  try { return JSON.parse(localStorage.getItem(RAND_CURSOR_KEY) || 'null'); }
+  catch (e) { return null; }
+}
+
+function saveCursor(chainIndex, pulseIndex, offset) {
+  try {
+    localStorage.setItem(RAND_CURSOR_KEY, JSON.stringify({ chainIndex, pulseIndex, offset }));
+  } catch (e) {}
+}
+
+function bitsLeft() {
+  let n = 0;
+  for (const p of rand.pulses) n += p.bits.length - p.offset;
+  return n;
+}
+
+// 补充随机池：按脉冲序号顺序往后取，不重复取同一个脉冲
+async function refillPool(force) {
+  if (rand.filling) return rand.filling;
+  if (!force && Date.now() - rand.lastAttempt < 30000) return false;
+  rand.lastAttempt = Date.now();
+
+  rand.filling = (async () => {
+    try {
+      if (nistBudgetLeft() < 1) return false;
+      rand.reqTimes.push(Date.now());
+      const last = parsePulse(await fetchJSON(NIST_BASE + '/pulse/last', NIST_TIMEOUT_MS));
+
+      let start;
+      if (rand.nextIndex === null) {
+        // 首次：接着上次读到一半的脉冲继续；游标太旧或没有游标，就取最新的一段
+        const cur = loadCursor();
+        if (cur && cur.chainIndex === last.chainIndex &&
+            Number.isInteger(cur.pulseIndex) && Number.isInteger(cur.offset) &&
+            cur.pulseIndex <= last.pulseIndex &&
+            last.pulseIndex - cur.pulseIndex <= NIST_MAX_BACKLOG) {
+          start = cur.pulseIndex;
+        } else {
+          start = last.pulseIndex - NIST_FILL_PULSES + 1;
+        }
+      } else {
+        start = rand.nextIndex;
+      }
+      if (start < 1) start = 1;
+      if (start > last.pulseIndex) return false;   // 还没有新脉冲
+
+      const cur = loadCursor();
+      const want = Math.min(NIST_FILL_PULSES, last.pulseIndex - start + 1);
+      rand.nextIndex = start;
+      let got = 0;
+      for (let i = 0; i < want; i++) {
+        const idx = start + i;
+        let pulse;
+        if (idx === last.pulseIndex) {
+          pulse = last;                                  // 复用刚取到的最新脉冲，不重复请求
+        } else {
+          if (nistBudgetLeft() < 1) break;
+          rand.reqTimes.push(Date.now());
+          pulse = parsePulse(await fetchJSON(
+            NIST_BASE + '/chain/' + last.chainIndex + '/pulse/' + idx, NIST_TIMEOUT_MS));
+        }
+        if (cur && cur.chainIndex === pulse.chainIndex && cur.pulseIndex === idx &&
+            cur.offset > 0 && cur.offset <= pulse.bits.length) {
+          pulse.offset = cur.offset;                     // 续读：跳过上次已经用过的位
+        }
+        if (!rand.pulses.some(x => x.pulseIndex === idx)) {
+          rand.pulses.push(pulse);
+          rand.pulses.sort((a, b) => a.pulseIndex - b.pulseIndex);
+          got++;
+        }
+        rand.nextIndex = idx + 1;
+      }
+      return got > 0;
+    } catch (e) {
+      console.warn('NIST beacon unavailable:', e && e.message);
+      return false;
+    } finally {
+      rand.filling = null;
+    }
+  })();
+
+  return rand.filling;
+}
+
+function dropExhausted() {
+  while (rand.pulses.length && rand.pulses[0].offset >= rand.pulses[0].bits.length) {
+    rand.pulses.shift();
+  }
+}
+
+// 取 1 位随机比特：1 → 正（阳），0 → 反（阴）
+async function nextBit() {
+  dropExhausted();
+  if (!rand.pulses.length) {
+    await refillPool(true);   // 池空了：强制再取一次（限速仍然生效）
+    dropExhausted();
+  }
+  const p = rand.pulses[0];
+  if (!p) {
+    // 信标连不上：浏览器加密随机兜底，并在界面上如实标注
+    rand.source = 'crypto';
+    const a = new Uint8Array(1);
+    crypto.getRandomValues(a);
+    return a[0] & 1;
+  }
+  const bit = p.bits[p.offset++];
+  rand.source = 'nist';
+  rand.meta = p;
+  saveCursor(p.chainIndex, p.pulseIndex, p.offset);
+  dropExhausted();
+  return bit;
+}
+
+// 掷一枚铜钱：返回 3（正/阳）或 2（反/阴），概率各 50%
 async function flipCoin() {
-  const val = await getTrueRandom();
-  return (val % 2 === 0) ? 3 : 2; // 3=face(正), 2=back(反)
+  const bit = await nextBit();
+  return bit === 1 ? 3 : 2;
+}
+
+function updateApiNote() {
+  const el = document.getElementById('apiNote');
+  if (!el) return;
+  if (rand.source === 'nist' && rand.meta) {
+    const m = rand.meta;
+    const url = NIST_BASE + '/chain/' + m.chainIndex + '/pulse/' + m.pulseIndex;
+    el.innerHTML =
+      '随机源：NIST 随机信标 2.0 · 脉冲 #' + m.pulseIndex + '（链 ' + m.chainIndex + '）· ' +
+      '<a href="' + url + '" target="_blank" rel="noopener noreferrer">逐位核对</a>' +
+      '<span class="sub">公开可验证的随机数，熵源含 NIST 纠缠光子 Bell 检验量子源</span>';
+  } else if (rand.source === 'crypto') {
+    el.innerHTML =
+      '随机源：浏览器加密随机' +
+      '<span class="sub">信标暂时连不上，本次起卦改用本机随机数</span>';
+  } else {
+    el.textContent = '';
+  }
+}
+
+function prefetchRandom() {
+  refillPool(true).catch(() => {});
 }
 
 // =====================
-// THREE.JS COIN ENGINE
+// THREE.JS COIN ENGINE（模型只加载一次 · 按需渲染）
 // =====================
 const coinScenes = [];
+let renderHandle = null;
+
+function renderAllOnce() {
+  for (const s of coinScenes) {
+    if (s.model) s.renderer.render(s.scene, s.camera);
+  }
+}
+
+// 只有铜钱还在转时才跑渲染循环；全部停稳后自动停，页面隐藏时也停
+function renderTick() {
+  renderHandle = null;
+  if (document.hidden) return;
+  let spinning = false;
+  for (const s of coinScenes) {
+    if (!s.model) continue;
+    if (!s.settled) {
+      s.idleRotY += 0.007;
+      s.model.rotation.y = s.idleRotY;
+      s.model.rotation.x = 0.25;
+      spinning = true;
+    }
+    s.renderer.render(s.scene, s.camera);
+  }
+  if (spinning) renderHandle = requestAnimationFrame(renderTick);
+}
+
+function startRenderLoop() {
+  if (renderHandle === null && !document.hidden) {
+    renderHandle = requestAnimationFrame(renderTick);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && coinScenes.some(s => s.model && !s.settled)) startRenderLoop();
+});
 
 function initCoinScenes() {
   const THREE = window.THREE;
-  if (!THREE) { setTimeout(initCoinScenes, 100); return; }
+  if (!THREE || !THREE.GLTFLoader) { setTimeout(initCoinScenes, 50); return; }
 
   for (let i = 0; i < 3; i++) {
     const canvas = document.getElementById('coinCanvas' + i);
@@ -1083,59 +1308,38 @@ function initCoinScenes() {
     rimLight.position.set(0, -4, -2);
     scene.add(rimLight);
 
-    const state = {
+    coinScenes.push({
       renderer, scene, camera,
       model: null,
       idleRotY: i * 1.2,
       // face=0 means front faces camera (正), face=Math.PI means back (反)
       targetFaceRot: 0,
       settled: false,   // whether coin has been revealed this round
-    };
-    coinScenes.push(state);
+    });
+  }
 
-    const loader = new THREE.GLTFLoader();
-    loader.load('coin.glb', (gltf) => {
-      const model = gltf.scene;
+  // coin.glb 只下载、解析一次；三个铜钱克隆同一份场景，共享几何体与材质
+  const loader = new THREE.GLTFLoader();
+  if (window.MeshoptDecoder) loader.setMeshoptDecoder(window.MeshoptDecoder);
+  loader.load('coin.glb', (gltf) => {
+    coinScenes.forEach((s) => {
+      const model = gltf.scene.clone(true);
       const box3 = new THREE.Box3().setFromObject(model);
       const center = box3.getCenter(new THREE.Vector3());
       const size = box3.getSize(new THREE.Vector3());
-      const maxDim = Math.max(size.x, size.y, size.z);
-      model.position.sub(center);
-      model.scale.setScalar(2.4 / maxDim);
-      scene.add(model);
-      state.model = model;
+      const maxDim = Math.max(size.x, size.y, size.z) || 1;
+      const k = 2.4 / maxDim;
+      model.scale.setScalar(k);
+      model.position.copy(center).multiplyScalar(-k);   // 缩放后把包围盒中心移到原点
+      s.scene.add(model);
+      s.model = model;
       model.rotation.x = 0.25;
-      model.rotation.y = state.idleRotY;
-    }, undefined, (err) => console.warn('GLB load error', err));
-
-    (function loop() {
-      requestAnimationFrame(loop);
-      const s = coinScenes[i];
-      if (s.model) {
-        if (!s.settled) {
-          // Idle: slow Y spin
-          s.idleRotY += 0.007;
-          s.model.rotation.y = s.idleRotY;
-          s.model.rotation.x = 0.25;
-        }
-        // When settled, model stays at targetFaceRot
-      }
-      renderer.render(scene, camera);
-    })();
-  }
+      model.rotation.y = s.idleRotY;
+    });
+    renderAllOnce();
+    startRenderLoop();
+  }, undefined, (err) => console.warn('GLB load error', err));
 }
-
-(function loadThree() {
-  const s1 = document.createElement('script');
-  s1.src = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js';
-  s1.onload = () => {
-    const s2 = document.createElement('script');
-    s2.src = 'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js';
-    s2.onload = initCoinScenes;
-    document.head.appendChild(s2);
-  };
-  document.head.appendChild(s1);
-})();
 
 // =====================
 // FLY ANIMATION HELPERS
@@ -1226,6 +1430,9 @@ function flyCoinsOutOfTurtle(results) {
       }, 700);
     }, i * 120); // stagger
   });
+
+  // 铜钱已停稳：渲染循环会自动停止，这里补一帧把最终朝向画出来
+  renderAllOnce();
 }
 
 // =====================
@@ -1247,7 +1454,7 @@ async function throwCoins() {
   btn.disabled = true;
 
   const status = document.getElementById('statusMsg');
-  status.innerHTML = '<span class="loading"></span>获取真随机数…';
+  status.innerHTML = '<span class="loading"></span>取随机数…';
 
   // Reset coin wrappers to normal position before flying in
   [0,1,2].forEach(i => {
@@ -1263,9 +1470,14 @@ async function throwCoins() {
     if (s) { s.settled = false; s.idleRotY = i*1.2; }
   });
 
+  startRenderLoop();   // 铜钱重新开始转
+
   // Get three random coin values
   const coins = await Promise.all([flipCoin(), flipCoin(), flipCoin()]);
   const sum = coins[0] + coins[1] + coins[2]; // 6,7,8,9
+
+  updateApiNote();                                       // 如实显示本次用的随机源
+  if (bitsLeft() < 36) refillPool(false).catch(() => {}); // 后台补池，不阻塞摇卦
 
   status.innerHTML = '<span class="loading"></span>铜钱入壳…';
 
@@ -1494,6 +1706,7 @@ function resetAll() {
       }
     }
   });
+  startRenderLoop();   // 铜钱重新开始转
   // Reset turtle shake
   const tc = document.getElementById('turtleContainer');
   tc.classList.remove('shaking');
@@ -1513,6 +1726,12 @@ function resetAll() {
   
   window.scrollTo({top:0, behavior:'smooth'});
 }
+
+// =====================
+// BOOT
+// =====================
+initCoinScenes();     // 等本地 three.js / GLTFLoader 就绪后初始化铜钱
+prefetchRandom();     // 后台预取随机比特，摇卦时不再等网络
 </script>
 </body>
 </html>
